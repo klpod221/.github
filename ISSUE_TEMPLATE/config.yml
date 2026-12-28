@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Website
+    url: https://klpod221.com
+    about: Portfolio, blog, and other projects by klpod221
+  - name: GitHub Sponsors
+    url: https://github.com/sponsors/klpod221
+    about: Support ongoing development of the klpod221 ecosystem
