@@ -1,0 +1,59 @@
+name: Reusable Rust CI
+
+on:
+  workflow_call:
+    inputs:
+      install-gpui-deps:
+        description: "Install Linux Wayland/X11/Vulkan/fontconfig system dependencies for GPUI"
+        type: boolean
+        default: true
+      xtask-cmd:
+        description: "xtask subcommand to run (empty to skip)"
+        type: string
+        default: "arch"
+      run-clippy:
+        description: "Run cargo clippy --workspace --all-targets"
+        type: boolean
+        default: true
+      extra-apt-packages:
+        description: "Space-separated extra apt packages to install on Ubuntu"
+        type: string
+        default: ""
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        if: inputs.install-gpui-deps || inputs.extra-apt-packages != ''
+        run: |
+          sudo apt-get update
+          PKGS=""
+          if [ "${{ inputs.install-gpui-deps }}" = "true" ]; then
+            PKGS="pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev libasound2-dev"
+          fi
+          if [ -n "${{ inputs.extra-apt-packages }}" ]; then
+            PKGS="$PKGS ${{ inputs.extra-apt-packages }}"
+          fi
+          sudo apt-get install -y --no-install-recommends $PKGS
+
+      - name: Architecture boundary check
+        if: inputs.xtask-cmd != ''
+        run: cargo xtask ${{ inputs.xtask-cmd }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        if: inputs.run-clippy
+        run: cargo clippy --workspace --all-targets

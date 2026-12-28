@@ -1,0 +1,216 @@
+name: Reusable GPUI App Release
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: "Human-readable app name for GitHub Release title (e.g. KReq)"
+        type: string
+        required: true
+      app-package:
+        description: "Main Cargo package to build (e.g. kreq-app)"
+        type: string
+        required: true
+      extra-packages:
+        description: "Optional extra Cargo packages to build alongside app-package (e.g. kerminal-mcp)"
+        type: string
+        default: ""
+      extra-apt-packages:
+        description: "Optional extra apt packages for Linux builds (e.g. libssl-dev libasound2-dev)"
+        type: string
+        default: ""
+      package-script:
+        description: "Path to the packaging script in the caller repository"
+        type: string
+        default: "scripts/package-release.sh"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          if [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match workspace version $CARGO_VERSION (run scripts/create-version.sh)"
+            exit 1
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            EXTRA_ARGS=()
+            if [ "$PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" \
+              --title "${{ inputs.app-name }} $GITHUB_REF_NAME" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+  build-linux:
+    name: Build ${{ matrix.suffix }}
+    needs: create-release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            suffix: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: release-${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld cmake pkg-config \
+            libfontconfig-dev libfreetype-dev \
+            libxcb1-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev rpm wget \
+            ${{ inputs.extra-apt-packages }}
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=lld"
+        run: |
+          PKG_ARGS="-p ${{ inputs.app-package }}"
+          for p in ${{ inputs.extra-packages }}; do
+            PKG_ARGS="$PKG_ARGS -p $p"
+          done
+          cargo build --release --locked $PKG_ARGS --target ${{ matrix.target }}
+
+      - name: Package
+        run: ${{ inputs.package-script }} "linux" "${{ matrix.target }}" "${{ matrix.suffix }}" "${{ needs.create-release.outputs.version }}"
+
+      - name: Upload artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3; do
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber && break || sleep 5
+          done
+
+  build-macos:
+    name: Build ${{ matrix.suffix }}
+    needs: create-release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            suffix: macos-aarch64
+          - target: x86_64-apple-darwin
+            suffix: macos-x86_64
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: |
+          PKG_ARGS="-p ${{ inputs.app-package }}"
+          for p in ${{ inputs.extra-packages }}; do
+            PKG_ARGS="$PKG_ARGS -p $p"
+          done
+          cargo build --release --locked $PKG_ARGS --target ${{ matrix.target }}
+
+      - name: Package
+        run: ${{ inputs.package-script }} "macos" "${{ matrix.target }}" "${{ matrix.suffix }}" "${{ needs.create-release.outputs.version }}"
+
+      - name: Upload artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3; do
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber && break || sleep 5
+          done
+
+  build-windows:
+    name: Build windows-x86_64
+    needs: create-release
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: release-windows-x86_64
+
+      - name: Build release binary
+        run: |
+          $pkgArgs = @("-p", "${{ inputs.app-package }}")
+          foreach ($p in ("${{ inputs.extra-packages }}" -split '\s+' | Where-Object { $_ })) {
+            $pkgArgs += @("-p", $p)
+          }
+          cargo build --release --locked @pkgArgs --target x86_64-pc-windows-msvc
+
+      - name: Package
+        shell: bash
+        run: ${{ inputs.package-script }} "windows" "x86_64-pc-windows-msvc" "windows-x86_64" "${{ needs.create-release.outputs.version }}"
+
+      - name: Upload artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3; do
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber && break || sleep 5
+          done
