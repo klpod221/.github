@@ -6,7 +6,7 @@ Default community health files and reusable GitHub Actions workflows for the `kl
 
 Automatically inherited by any public repository under `klpod221` that does not define its own override:
 
-- [FUNDING.yml](FUNDING.yml): GitHub Sponsors and Buy Me a Coffee links.
+- [.github/FUNDING.yml](.github/FUNDING.yml): GitHub Sponsors and Buy Me a Coffee links.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant v2.1.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contribution guide and Conventional Commits note.
 - [SECURITY.md](SECURITY.md): Private vulnerability reporting policy.
