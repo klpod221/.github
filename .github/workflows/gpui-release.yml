@@ -7,6 +7,10 @@ on:
         description: "Human-readable app name for GitHub Release title (e.g. KReq)"
         type: string
         required: true
+      bin-name:
+        description: "Binary / archive prefix (e.g. kreq, kerminal)"
+        type: string
+        required: true
       app-package:
         description: "Main Cargo package to build (e.g. kreq-app)"
         type: string
@@ -23,6 +27,25 @@ on:
         description: "Path to the packaging script in the caller repository"
         type: string
         default: "scripts/package-release.sh"
+      flatpak-app-id:
+        description: "Flatpak app ID (e.g. com.klpod221.KReq). Leave empty to skip Flatpak build."
+        type: string
+        default: ""
+      enable-aur:
+        description: "Whether to publish PKGBUILDs to AUR on non-prerelease tags"
+        type: boolean
+        default: false
+      aur-repos:
+        description: 'JSON array of AUR repo names (e.g. ["kreq","kreq-bin"])'
+        type: string
+        default: '["placeholder"]'
+      enable-metadata:
+        description: "Generate and upload SHA256SUMS and latest.json"
+        type: boolean
+        default: true
+    secrets:
+      AUR_SSH_PRIVATE_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -92,6 +115,9 @@ jobs:
             suffix: linux-aarch64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -125,7 +151,7 @@ jobs:
       - name: Package
         run: ${{ inputs.package-script }} "linux" "${{ matrix.target }}" "${{ matrix.suffix }}" "${{ needs.create-release.outputs.version }}"
 
-      - name: Upload artifact
+      - name: Upload artifact to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -148,6 +174,9 @@ jobs:
             suffix: macos-x86_64
     runs-on: macos-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -158,7 +187,9 @@ jobs:
           workspaces: ". -> target"
           shared-key: release-${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build release binary (using Xcode ld_prime)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           PKG_ARGS="-p ${{ inputs.app-package }}"
           for p in ${{ inputs.extra-packages }}; do
@@ -169,7 +200,7 @@ jobs:
       - name: Package
         run: ${{ inputs.package-script }} "macos" "${{ matrix.target }}" "${{ matrix.suffix }}" "${{ needs.create-release.outputs.version }}"
 
-      - name: Upload artifact
+      - name: Upload artifact to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -184,6 +215,9 @@ jobs:
       contents: write
     runs-on: windows-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -192,25 +226,208 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          shared-key: release-windows-x86_64
+          shared-key: release-x86_64-pc-windows-msvc
+
+      - name: Install Windows packaging tools
+        run: |
+          choco install nsis -y
+          dotnet tool install --global wix --version 5.0.2
+          echo "/c/Program Files (x86)/NSIS" >> "$GITHUB_PATH"
+          echo "$USERPROFILE/.dotnet/tools" >> "$GITHUB_PATH"
 
       - name: Build release binary
         run: |
-          $pkgArgs = @("-p", "${{ inputs.app-package }}")
-          foreach ($p in ("${{ inputs.extra-packages }}" -split '\s+' | Where-Object { $_ })) {
-            $pkgArgs += @("-p", $p)
-          }
-          cargo build --release --locked @pkgArgs --target x86_64-pc-windows-msvc
+          PKG_ARGS="-p ${{ inputs.app-package }}"
+          for p in ${{ inputs.extra-packages }}; do
+            PKG_ARGS="$PKG_ARGS -p $p"
+          done
+          cargo build --release --locked $PKG_ARGS --target x86_64-pc-windows-msvc
 
       - name: Package
-        shell: bash
         run: ${{ inputs.package-script }} "windows" "x86_64-pc-windows-msvc" "windows-x86_64" "${{ needs.create-release.outputs.version }}"
 
-      - name: Upload artifact
-        shell: bash
+      - name: Upload artifact to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3; do
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber && break || sleep 5
           done
+
+  build-flatpak:
+    name: Build Flatpak (${{ matrix.arch }})
+    needs: [create-release, build-linux]
+    if: ${{ inputs.flatpak-app-id != '' }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            suffix: linux-x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            suffix: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Flatpak runtime & builder state
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/share/flatpak
+            flatpak/.flatpak-builder/cache
+          key: flatpak-${{ matrix.arch }}-${{ hashFiles(format('flatpak/{0}.yml', inputs.flatpak-app-id)) }}
+
+      - name: Install Flatpak Builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: Download Linux release tarball
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+          BIN_NAME: ${{ inputs.bin-name }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" \
+            -p "${BIN_NAME}-${VERSION}-${{ matrix.suffix }}.tar.gz" \
+            -O "flatpak/${BIN_NAME}-linux.tar.gz"
+
+      - name: Build Flatpak bundle
+        env:
+          BIN_NAME: ${{ inputs.bin-name }}
+          APP_ID: ${{ inputs.flatpak-app-id }}
+        run: |
+          cd flatpak
+          flatpak-builder build-dir "${APP_ID}.yml" \
+            --arch=${{ matrix.arch }} --force-clean --user \
+            --install-deps-from=flathub --repo=repo
+          flatpak build-bundle repo "${BIN_NAME}-${{ matrix.arch }}.flatpak" "${APP_ID}" \
+            --arch=${{ matrix.arch }}
+
+      - name: Upload Flatpak
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BIN_NAME: ${{ inputs.bin-name }}
+        run: |
+          for i in 1 2 3; do
+            gh release upload "$GITHUB_REF_NAME" "flatpak/${BIN_NAME}-${{ matrix.arch }}.flatpak" --clobber && break || sleep 5
+          done
+
+  publish-aur:
+    name: Publish to AUR (${{ matrix.repo }})
+    needs: [create-release, build-linux]
+    if: ${{ inputs.enable-aur && needs.create-release.outputs.prerelease != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(inputs.aur-repos) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check AUR credentials
+        id: aur_check
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR publish for ${{ matrix.repo }}."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Dependencies and Create User
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -S --noconfirm git openssh pacman-contrib sudo
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+
+      - name: Setup SSH
+        if: steps.aur_check.outputs.configured == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          git config --global core.sshCommand "ssh -i ~/.ssh/aur -o StrictHostKeyChecking=no"
+
+      - name: Configure Git
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor }}@users.noreply.github.com"
+
+      - name: Clone AUR Repository
+        if: steps.aur_check.outputs.configured == 'true'
+        run: git clone ssh://aur@aur.archlinux.org/${{ matrix.repo }}.git /tmp/aur-repo
+
+      - name: Sync PKGBUILD from repository and bump version
+        if: steps.aur_check.outputs.configured == 'true'
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          cp "$GITHUB_WORKSPACE/packaging/aur/${{ matrix.repo }}/PKGBUILD" /tmp/aur-repo/PKGBUILD
+          chown -R builder:builder /tmp/aur-repo
+          sudo -u builder env VERSION="$VERSION" bash -c '
+            cd /tmp/aur-repo
+            sed -i "s/^pkgver=.*/pkgver=$VERSION/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+            updpkgsums
+            makepkg --printsrcinfo > .SRCINFO
+          '
+
+      - name: Commit and Push to AUR
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          cd /tmp/aur-repo
+          git config --global --add safe.directory /tmp/aur-repo
+          git add PKGBUILD .SRCINFO
+          if ! git diff --cached --quiet; then
+            git commit -m "Update to version ${{ github.ref_name }}"
+            git push
+          else
+            echo "No changes to commit."
+          fi
+
+  publish-metadata:
+    name: Publish latest.json & checksums
+    needs: [create-release, build-linux, build-macos, build-windows, build-flatpak]
+    if: ${{ inputs.enable-metadata && !failure() && !cancelled() && needs.build-linux.result == 'success' && needs.build-macos.result == 'success' && needs.build-windows.result == 'success' && (needs.build-flatpak.result == 'success' || needs.build-flatpak.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Generate latest.json and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          mkdir -p assets && cd assets
+          gh release download "$GITHUB_REF_NAME" \
+            -p "*.tar.gz" -p "*.zip" -p "*.deb" -p "*.rpm" -p "*.AppImage" -p "*.flatpak" -p "*.dmg" -p "*-setup.exe" -p "*.msi" \
+            --clobber
+          sha256sum * > SHA256SUMS
+
+          NOTES=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version: $version, notes: $notes, pub_date: $pub_date}' > latest.json
+
+          gh release upload "$GITHUB_REF_NAME" latest.json SHA256SUMS --clobber

@@ -57,7 +57,12 @@ jobs:
     uses: klpod221/.github/.github/workflows/gpui-release.yml@main
     with:
       app-name: KReq
+      bin-name: kreq
       app-package: kreq-app
+      flatpak-app-id: com.klpod221.KReq
+      enable-aur: true
+      aur-repos: '["kreq","kreq-bin"]'
+    secrets: inherit
 ```
 
 ### Tauri + Vue Release (`.github/workflows/release.yml`)
