@@ -160,20 +160,12 @@ jobs:
           done
 
   build-macos:
-    name: Build ${{ matrix.suffix }}
+    name: Build macOS (aarch64 + x86_64)
     needs: create-release
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            suffix: macos-aarch64
-          - target: x86_64-apple-darwin
-            suffix: macos-x86_64
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -181,13 +173,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          shared-key: release-${{ matrix.target }}
+          shared-key: release-macos-all
 
-      - name: Build release binary (using Xcode ld_prime)
+      - name: Build and package macOS targets (aarch64 + x86_64)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
@@ -195,12 +187,12 @@ jobs:
           for p in ${{ inputs.extra-packages }}; do
             PKG_ARGS="$PKG_ARGS -p $p"
           done
-          cargo build --release --locked $PKG_ARGS --target ${{ matrix.target }}
+          cargo build --release --locked $PKG_ARGS --target aarch64-apple-darwin
+          ${{ inputs.package-script }} "macos" "aarch64-apple-darwin" "macos-aarch64" "${{ needs.create-release.outputs.version }}"
+          cargo build --release --locked $PKG_ARGS --target x86_64-apple-darwin
+          ${{ inputs.package-script }} "macos" "x86_64-apple-darwin" "macos-x86_64" "${{ needs.create-release.outputs.version }}"
 
-      - name: Package
-        run: ${{ inputs.package-script }} "macos" "${{ matrix.target }}" "${{ matrix.suffix }}" "${{ needs.create-release.outputs.version }}"
-
-      - name: Upload artifact to GitHub Release
+      - name: Upload artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
