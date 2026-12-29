@@ -15,6 +15,26 @@ on:
         description: "Additional arguments passed to tauri-apps/tauri-action"
         type: string
         default: ""
+      bin-name:
+        description: "Binary name for portable Linux tarball, Flatpak, and AUR (e.g. kbox)"
+        type: string
+        default: ""
+      flatpak-app-id:
+        description: "Flatpak app ID (empty to skip Flatpak build)"
+        type: string
+        default: ""
+      enable-aur:
+        description: "Publish to AUR on non-prerelease tags"
+        type: boolean
+        default: false
+      aur-repos:
+        description: 'JSON array of AUR repo names (e.g. ["kbox","kbox-bin"])'
+        type: string
+        default: "[]"
+      enable-metadata:
+        description: "Publish latest.json and SHA256SUMS"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -88,3 +108,206 @@ jobs:
           releaseDraft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: --target x86_64-apple-darwin ${{ inputs.tauri-args }}
+
+      - name: Build and upload portable Linux tarball
+        if: runner.os == 'Linux' && inputs.bin-name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BIN_NAME: ${{ inputs.bin-name }}
+          APP_ID: ${{ inputs.flatpak-app-id }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG_DIR="dist-portable"
+          mkdir -p "$PKG_DIR/share/applications" "$PKG_DIR/share/metainfo" \
+            "$PKG_DIR/share/icons/hicolor/128x128/apps" \
+            "$PKG_DIR/share/icons/hicolor/256x256/apps" \
+            "$PKG_DIR/share/icons/hicolor/512x512/apps"
+
+          cp "target/release/${BIN_NAME}" "$PKG_DIR/${BIN_NAME}"
+          chmod +x "$PKG_DIR/${BIN_NAME}"
+
+          if [ -n "$APP_ID" ] && [ -f "packaging/linux/${APP_ID}.desktop" ]; then
+            cp "packaging/linux/${APP_ID}.desktop" "$PKG_DIR/share/applications/${APP_ID}.desktop"
+          fi
+          if [ -n "$APP_ID" ] && [ -f "packaging/linux/${APP_ID}.metainfo.xml" ]; then
+            sed "s/@VERSION@/${VERSION}/g; s/@DATE@/$(date -u +%Y-%m-%d)/g" \
+              "packaging/linux/${APP_ID}.metainfo.xml" > "$PKG_DIR/share/metainfo/${APP_ID}.metainfo.xml"
+          fi
+          if [ -n "$APP_ID" ]; then
+            [ -f "src-tauri/icons/128x128.png" ] && cp "src-tauri/icons/128x128.png" "$PKG_DIR/share/icons/hicolor/128x128/apps/${APP_ID}.png"
+            [ -f "src-tauri/icons/128x128@2x.png" ] && cp "src-tauri/icons/128x128@2x.png" "$PKG_DIR/share/icons/hicolor/256x256/apps/${APP_ID}.png"
+            [ -f "src-tauri/icons/icon.png" ] && cp "src-tauri/icons/icon.png" "$PKG_DIR/share/icons/hicolor/512x512/apps/${APP_ID}.png"
+          fi
+
+          TARBALL="${BIN_NAME}-${VERSION}-linux-x86_64.tar.gz"
+          tar -C "$PKG_DIR" -czf "$TARBALL" .
+          for i in 1 2 3; do
+            gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber && break || sleep 5
+          done
+
+  build-flatpak:
+    name: Build Flatpak (x86_64)
+    needs: release
+    if: ${{ inputs.flatpak-app-id != '' && inputs.bin-name != '' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Flatpak runtime & builder state
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/share/flatpak
+            flatpak/.flatpak-builder/cache
+          key: flatpak-x86_64-${{ hashFiles(format('flatpak/{0}.yml', inputs.flatpak-app-id)) }}
+
+      - name: Install Flatpak Builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: Download Linux release tarball
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BIN_NAME: ${{ inputs.bin-name }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" \
+            -p "${BIN_NAME}-${VERSION}-linux-x86_64.tar.gz" \
+            -O "flatpak/${BIN_NAME}-linux.tar.gz"
+
+      - name: Build Flatpak bundle
+        env:
+          BIN_NAME: ${{ inputs.bin-name }}
+          APP_ID: ${{ inputs.flatpak-app-id }}
+        run: |
+          cd flatpak
+          flatpak-builder build-dir "${APP_ID}.yml" \
+            --arch=x86_64 --force-clean --user \
+            --install-deps-from=flathub --repo=repo
+          flatpak build-bundle repo "${BIN_NAME}-x86_64.flatpak" "${APP_ID}" \
+            --arch=x86_64
+
+      - name: Upload Flatpak
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BIN_NAME: ${{ inputs.bin-name }}
+        run: |
+          for i in 1 2 3; do
+            gh release upload "$GITHUB_REF_NAME" "flatpak/${BIN_NAME}-x86_64.flatpak" --clobber && break || sleep 5
+          done
+
+  publish-aur:
+    name: Publish to AUR (${{ matrix.repo }})
+    needs: release
+    if: ${{ inputs.enable-aur && !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(inputs.aur-repos) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check AUR credentials
+        id: aur_check
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR publish for ${{ matrix.repo }}."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Dependencies and Create User
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -S --noconfirm git openssh pacman-contrib sudo
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+
+      - name: Setup SSH
+        if: steps.aur_check.outputs.configured == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          git config --global core.sshCommand "ssh -i ~/.ssh/aur -o StrictHostKeyChecking=no"
+
+      - name: Configure Git
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor }}@users.noreply.github.com"
+
+      - name: Clone AUR Repository
+        if: steps.aur_check.outputs.configured == 'true'
+        run: git clone ssh://aur@aur.archlinux.org/${{ matrix.repo }}.git /tmp/aur-repo
+
+      - name: Sync PKGBUILD from repository and bump version
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cp "$GITHUB_WORKSPACE/packaging/aur/${{ matrix.repo }}/PKGBUILD" /tmp/aur-repo/PKGBUILD
+          chown -R builder:builder /tmp/aur-repo
+          sudo -u builder env VERSION="$VERSION" bash -c '
+            cd /tmp/aur-repo
+            sed -i "s/^pkgver=.*/pkgver=$VERSION/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+            updpkgsums
+            makepkg --printsrcinfo > .SRCINFO
+          '
+
+      - name: Commit and Push to AUR
+        if: steps.aur_check.outputs.configured == 'true'
+        run: |
+          cd /tmp/aur-repo
+          git config --global --add safe.directory /tmp/aur-repo
+          git add PKGBUILD .SRCINFO
+          if ! git diff --cached --quiet; then
+            git commit -m "Update to version ${{ github.ref_name }}"
+            git push
+          else
+            echo "No changes to commit."
+          fi
+
+  publish-metadata:
+    name: Publish latest.json & checksums
+    needs: [release, build-flatpak]
+    if: ${{ inputs.enable-metadata && !failure() && !cancelled() && needs.release.result == 'success' && (needs.build-flatpak.result == 'success' || needs.build-flatpak.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Generate latest.json and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p assets && cd assets
+          gh release download "$GITHUB_REF_NAME" \
+            -p "*.tar.gz" -p "*.zip" -p "*.deb" -p "*.rpm" -p "*.AppImage" -p "*.flatpak" -p "*.dmg" -p "*-setup.exe" -p "*.msi" \
+            --clobber
+          sha256sum * > SHA256SUMS
+
+          NOTES=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version: $version, notes: $notes, pub_date: $pub_date}' > latest.json
+
+          gh release upload "$GITHUB_REF_NAME" latest.json SHA256SUMS --clobber
