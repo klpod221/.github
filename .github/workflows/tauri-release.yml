@@ -295,6 +295,7 @@ jobs:
       - name: Generate latest.json and SHA256SUMS
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p assets && cd assets
