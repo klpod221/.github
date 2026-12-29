@@ -58,6 +58,7 @@ jobs:
             libssl-dev pkg-config
 
       - name: Install frontend dependencies
+        shell: bash
         run: |
           if [ -f pnpm-lock.yaml ]; then
             corepack enable && pnpm install --frozen-lockfile
