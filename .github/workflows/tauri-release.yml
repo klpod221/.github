@@ -30,7 +30,7 @@ jobs:
           - os: macos-latest
             args: "--target aarch64-apple-darwin"
           - os: windows-latest
-            args: ""
+            args: ${{ contains(github.ref_name, '-') && '--bundles nsis' || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
