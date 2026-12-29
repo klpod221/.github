@@ -47,6 +47,20 @@ rm -f Cargo.toml.bak
 
 FILES_TO_ADD=("Cargo.toml" "Cargo.lock")
 
+if [[ -f "package.json" ]]; then
+    echo "🔄 Updating version to $VERSION in package.json..."
+    sed -i.bak -E "s/\"version\": \"[^\"]+\"/\"version\": \"$VERSION\"/" package.json
+    rm -f package.json.bak
+    FILES_TO_ADD+=("package.json")
+fi
+
+if [[ -f "src-tauri/tauri.conf.json" ]]; then
+    echo "🔄 Updating version to $VERSION in src-tauri/tauri.conf.json..."
+    sed -i.bak -E "s/\"version\": \"[^\"]+\"/\"version\": \"$VERSION\"/" src-tauri/tauri.conf.json
+    rm -f src-tauri/tauri.conf.json.bak
+    FILES_TO_ADD+=("src-tauri/tauri.conf.json")
+fi
+
 if [[ "$VERSION" != *-* ]]; then
     for pkg in "packaging/aur/${APP_NAME}/PKGBUILD" "packaging/aur/${APP_NAME}-bin/PKGBUILD"; do
         if [[ -f "$pkg" ]]; then

@@ -48,8 +48,6 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
 
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
@@ -75,6 +73,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "${{ inputs.app-name }} ${{ github.ref_name }}"
           releaseDraft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }} ${{ inputs.tauri-args }}
 
       - name: Build and publish Tauri release (macOS x86_64 cross-compile)
@@ -86,4 +85,5 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "${{ inputs.app-name }} ${{ github.ref_name }}"
           releaseDraft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: --target x86_64-apple-darwin ${{ inputs.tauri-args }}
